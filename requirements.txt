@@ -1,0 +1,19 @@
+# --- SimplyUtd backend (FastAPI) ---
+fastapi==0.128.8
+uvicorn[standard]==0.39.0
+python-dotenv==1.2.1
+pydantic==2.12.5
+email-validator==2.3.0
+python-multipart==0.0.20
+
+# --- Data ---
+pymongo==4.18.0
+
+# --- Integrations ---
+feedparser==6.0.11
+httpx==0.28.1
+cloudinary==1.44.1
+
+# --- Dev / tests ---
+pytest==8.4.2
+mongomock==4.3.0
