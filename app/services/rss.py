@@ -18,23 +18,33 @@ import httpx
 
 from ..config import settings
 from ..utils import http_url, parse_datetime, strip_html
-from . import classify
+from . import classify, cover_image
 
 logger = logging.getLogger("simplyutd.rss")
 
-class _EmbeddedImages(HTMLParser):
-    """Find images in syndicated HTML, including lazy-loaded WordPress images."""
 
-    def __init__(self) -> None:
+class _EmbeddedImages(HTMLParser):
+    """Find editorial images in syndicated HTML while skipping emojis and promo banners."""
+
+    def __init__(self, *, base: str = "") -> None:
         super().__init__()
+        self.base = base
         self.urls: list[str] = []
+        self.rejected_urls: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "img":
             attributes = dict(attrs)
+            allowed_tag = cover_image.is_cover_img_attributes(attributes)
             for key in ("data-src", "data-lazy-src", "src"):
                 if value := attributes.get(key):
-                    self.urls.append(value)
+                    resolved = http_url(value, base=self.base)
+                    if not resolved:
+                        continue
+                    if allowed_tag and cover_image.is_cover_image_url(resolved):
+                        self.urls.append(resolved)
+                    else:
+                        self.rejected_urls.append(resolved)
 
 
 @dataclass
@@ -52,10 +62,14 @@ class FeedEntry:
     published_at: datetime | None = None
     external: bool = True
     image_alternatives: list[str] = field(default_factory=list)
+    prefer_preview_image: bool = False
+    rejected_images: list[str] = field(default_factory=list)
 
     def image_urls(self) -> list[str]:
         return list(dict.fromkeys(
-            url for value in (self.image, *self.image_alternatives) if (url := http_url(value))
+            url
+            for value in (self.image, *self.image_alternatives)
+            if (url := http_url(value)) and cover_image.is_cover_image_url(url)
         ))
 
 
@@ -78,9 +92,18 @@ def _width(media: dict) -> int:
         return 0
 
 
-def _image_urls(entry: dict, link: str) -> list[str]:
-    """Prefer the largest Media RSS image, then try enclosures and HTML images."""
-    candidates = []
+def _image_urls(entry: dict, link: str) -> tuple[list[str], list[str], bool]:
+    """Prefer the largest Media RSS image, then try enclosures and HTML images.
+
+    Returns ``(urls, rejected_urls, prefer_preview_image)``.
+    ``prefer_preview_image`` is True when the feed carries no full-size media
+    attachment (for example only inline body ``<img>`` tags or a small
+    ``<media:thumbnail>`` under 480px), signalling ingestion to check the
+    article's OpenGraph hero cover first.
+    """
+    media_candidates: list[str] = []
+    rejected_candidates: list[str] = []
+    has_full_media_cover = False
     for key in ("media_content", "media_thumbnail", "enclosures", "links"):
         media = [item for item in (entry.get(key) or []) if isinstance(item, dict)]
         for item in sorted(media, key=_width, reverse=True):
@@ -90,18 +113,31 @@ def _image_urls(entry: dict, link: str) -> list[str]:
             medium = (item.get("medium") or "").lower()
             if (mime and not mime.startswith("image/")) or (medium and medium != "image"):
                 continue
-            if value := item.get("url") or item.get("href"):
-                candidates.append(value)
+            value = item.get("url") or item.get("href")
+            resolved = http_url(value, base=link) if value else None
+            if not resolved:
+                continue
+            if cover_image.is_cover_image_url(resolved):
+                media_candidates.append(resolved)
+                width = _width(item)
+                if key in ("media_content", "enclosures", "links") and (width == 0 or width >= 480):
+                    has_full_media_cover = True
+                elif key == "media_thumbnail" and width >= 480:
+                    has_full_media_cover = True
+            else:
+                rejected_candidates.append(resolved)
 
-    parser = _EmbeddedImages()
+    parser = _EmbeddedImages(base=link)
     for html in (entry.get("summary"), entry.get("description")):
         if html:
             parser.feed(html)
     for content in entry.get("content") or []:
         if isinstance(content, dict) and content.get("value"):
             parser.feed(content["value"])
-    candidates.extend(parser.urls)
-    return list(dict.fromkeys(url for value in candidates if (url := http_url(value, base=link))))
+
+    urls = list(dict.fromkeys([*media_candidates, *parser.urls]))
+    rejected = list(dict.fromkeys([*rejected_candidates, *parser.rejected_urls]))
+    return urls, rejected, (not has_full_media_cover)
 
 
 def normalize_entry(entry: dict, feed_title: str = "", category: str = "News", *, feed_url: str = "") -> FeedEntry | None:
@@ -109,7 +145,7 @@ def normalize_entry(entry: dict, feed_title: str = "", category: str = "News", *
     link = http_url(entry.get("link"), base=feed_url)
     if not title or not link:
         return None
-    images = _image_urls(entry, link)
+    images, rejected_images, prefer_preview = _image_urls(entry, link)
     summary_html = entry.get("summary") or entry.get("description") or ""
     summary = strip_html(summary_html)
     tags = [strip_html(t.get("term", "")) for t in (entry.get("tags") or []) if isinstance(t, dict)]
@@ -135,6 +171,8 @@ def normalize_entry(entry: dict, feed_title: str = "", category: str = "News", *
             or entry.get("updated")
         ),
         external=True,
+        prefer_preview_image=prefer_preview,
+        rejected_images=rejected_images,
     )
 
 

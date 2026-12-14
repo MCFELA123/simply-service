@@ -12,6 +12,7 @@ from cloudinary.utils import cloudinary_url
 
 from ..config import settings
 from ..utils import http_url, new_id
+from . import cover_image
 
 logger = logging.getLogger("simplyutd.cloudinary")
 
@@ -125,22 +126,36 @@ def image_key(url: str) -> str:
 def upload_remote(
     url: str, *, folder: str = "news", public_id: str | None = None
 ) -> str | None:
-    """Copy a publisher image to Cloudinary; never return a hotlink or fetch URL."""
+    """Copy a validated publisher cover image to Cloudinary; reject banners/icons."""
     source_url = http_url(url)
     if not source_url or not _ensure_config():
         return None
+    if not cover_image.is_cover_image_url(source_url):
+        _record_error(ValueError("Rejected non-cover image URL"))
+        logger.info("Skipping non-cover image candidate")
+        return None
     target_folder = f"{settings.cloudinary_folder}/{folder}".strip("/")
+    resolved_public_id = public_id or image_key(source_url)
     try:
         result = cloudinary.uploader.upload(
             source_url,
             folder=target_folder,
-            public_id=public_id or image_key(source_url),
+            public_id=resolved_public_id,
             resource_type="image",
             type="upload",
             allowed_formats=["jpg", "jpeg", "png", "webp", "avif", "gif"],
             overwrite=False,
             timeout=20,
         )
+        width = cover_image.parse_pixel_int(result.get("width"))
+        height = cover_image.parse_pixel_int(result.get("height"))
+        if (width is not None or height is not None) and not cover_image.is_valid_cover_dimensions(width, height):
+            asset_public_id = result.get("public_id") or f"{target_folder}/{resolved_public_id}".strip("/")
+            try:
+                cloudinary.uploader.destroy(asset_public_id, resource_type="image", invalidate=True)
+            except Exception:  # noqa: BLE001 - best-effort cleanup of rejected asset
+                logger.debug("Failed to destroy rejected Cloudinary image %s", asset_public_id, exc_info=True)
+            raise ValueError(f"Rejected non-cover image dimensions ({width}x{height})")
         stored_url = http_url(result.get("secure_url"))
         if not stored_url or not stored_url.lower().startswith("https://"):
             raise ValueError("Cloudinary did not return an HTTPS delivery URL")

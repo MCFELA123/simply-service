@@ -8,12 +8,14 @@ import httpx
 
 from ..config import settings
 from ..utils import http_url, strip_html
+from . import cover_image
 
 logger = logging.getLogger("simplyutd.excerpt")
 
 _MAX_HTML = 300_000
 _DESCRIPTION_KEYS = ("og:description", "twitter:description", "description")
-_IMAGE_KEYS = ("og:image:secure_url", "og:image", "og:image:url", "twitter:image", "twitter:image:src")
+_OG_IMAGE_KEYS = ("og:image:secure_url", "og:image", "og:image:url")
+_TWITTER_IMAGE_KEYS = ("twitter:image", "twitter:image:src")
 
 
 class _MetaParser(HTMLParser):
@@ -29,6 +31,33 @@ class _MetaParser(HTMLParser):
         content = (attributes.get("content") or "").strip()
         if name and content:
             self.values.setdefault(name, content)
+
+
+def _valid_meta_image(
+    values: dict[str, str],
+    keys: tuple[str, ...],
+    *,
+    base_url: str,
+    alt_key: str,
+    width_key: str | None = None,
+    height_key: str | None = None,
+) -> str | None:
+    if cover_image.is_non_cover_alt(values.get(alt_key)):
+        return None
+    if width_key and height_key:
+        width = cover_image.parse_pixel_int(values.get(width_key))
+        height = cover_image.parse_pixel_int(values.get(height_key))
+        if width is not None and width < cover_image.MIN_COVER_WIDTH:
+            return None
+        if height is not None and height < cover_image.MIN_COVER_HEIGHT:
+            return None
+        if width is not None and height is not None and not cover_image.is_valid_cover_dimensions(width, height):
+            return None
+    for key in keys:
+        url = http_url(values.get(key), base=base_url)
+        if url and cover_image.is_cover_image_url(url):
+            return url
+    return None
 
 
 def fetch_preview(url: str, *, timeout: float | None = None) -> dict[str, str | None]:
@@ -63,5 +92,17 @@ def fetch_preview(url: str, *, timeout: float | None = None) -> dict[str, str | 
     parser = _MetaParser()
     parser.feed(html)
     desc = next((parser.values[key] for key in _DESCRIPTION_KEYS if key in parser.values), None)
-    image = next((url for key in _IMAGE_KEYS if (url := http_url(parser.values.get(key), base=base_url))), None)
+    image = _valid_meta_image(
+        parser.values,
+        _OG_IMAGE_KEYS,
+        base_url=base_url,
+        alt_key="og:image:alt",
+        width_key="og:image:width",
+        height_key="og:image:height",
+    ) or _valid_meta_image(
+        parser.values,
+        _TWITTER_IMAGE_KEYS,
+        base_url=base_url,
+        alt_key="twitter:image:alt",
+    )
     return {"description": strip_html(desc)[:settings.news_excerpt_length] or None, "image": image}
