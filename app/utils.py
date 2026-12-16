@@ -1,6 +1,7 @@
 """Shared helpers: id generation, slugs, dates and document serialisation."""
 from __future__ import annotations
 
+import html
 import re
 import unicodedata
 import uuid
@@ -10,6 +11,10 @@ from urllib.parse import urljoin, urlsplit
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _TAG_RE = re.compile(r"<[^>]+>")
+_WP_RSS_FOOTER_RE = re.compile(
+    r"\s*(?:The post\s+.+?\s+appeared first on\s+.+?\.?|Read more(?:\s+at|\s+on)?\s+.+?\.?)\s*$",
+    re.IGNORECASE,
+)
 HTTP_URL_PATTERN = re.compile(r"^https?://[^/\s?#@\\]+(?:[/?#][^\s\\]*)?\Z", re.IGNORECASE)
 
 
@@ -50,19 +55,30 @@ def slugify(value: str, fallback: str | None = None) -> str:
 
 
 def strip_html(value: str | None) -> str:
-    """Remove HTML tags and collapse whitespace (for RSS summaries)."""
+    """Decode HTML entities, remove HTML tags (including entity-encoded ones), and collapse whitespace."""
     if not value:
         return ""
-    text = _TAG_RE.sub(" ", value)
-    text = (
-        text.replace("&amp;", "&")
-        .replace("&nbsp;", " ")
-        .replace("&#8217;", "\u2019")
-        .replace("&#8216;", "\u2018")
-        .replace("&quot;", '"')
-        .replace("&#39;", "'")
-    )
-    return re.sub(r"\s+", " ", text).strip()
+    text = value
+    # Unescape up to twice so double-encoded RSS markup (e.g. &lt;span ...&gt;, &#039;)
+    # is decoded and stripped cleanly.
+    for _ in range(2):
+        unescaped = html.unescape(text)
+        text = _TAG_RE.sub(" ", unescaped)
+        if text == unescaped and unescaped == value:
+            break
+    text = html.unescape(text).replace("\xa0", " ")
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+([.,;:!?])", r"\1", text)
+    return text
+
+
+def clean_syndicated_text(value: str | None) -> str:
+    """Clean RSS/HTML text and strip WordPress syndication footers like 'The post ... appeared first on ...'."""
+    text = strip_html(value)
+    if not text:
+        return ""
+    cleaned = _WP_RSS_FOOTER_RE.sub("", text).strip()
+    return cleaned or text
 
 
 def initials_from(name: str) -> str:

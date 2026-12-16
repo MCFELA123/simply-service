@@ -16,6 +16,7 @@ from pymongo import ASCENDING, DESCENDING, MongoClient
 from pymongo.database import Database
 
 from .config import settings
+from .services.cover_image import KNOWN_BAD_IMAGE_KEYS
 from .utils import HTTP_URL_PATTERN
 
 logger = logging.getLogger("simplyutd.db")
@@ -36,8 +37,12 @@ USERS = "users"
 SESSIONS = "sessions"
 NEWS_SOURCES = "news_sources"
 
-# Do not expose older image-less stories while the stored corpus is being cleaned up.
-PUBLISHED_NEWS = {"status": "Published", "image": {"$regex": HTTP_URL_PATTERN}}
+# Do not expose image-less stories or known promo-banner / emoji placeholders.
+PUBLISHED_NEWS = {
+    "status": "Published",
+    "image": {"$regex": HTTP_URL_PATTERN},
+    "image_source_key": {"$nin": sorted(KNOWN_BAD_IMAGE_KEYS)},
+}
 
 
 def connect() -> Database:

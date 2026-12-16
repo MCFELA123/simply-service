@@ -17,30 +17,37 @@ from pymongo.database import Database
 from .. import db as db_module
 from ..db import get_db
 from ..services import news_service
-from ..utils import serialize_many
+from ..utils import serialize_many, strip_html, utcnow
 
 router = APIRouter(prefix="/api/home", tags=["home"])
 
 
 @router.get("")
 def home(database: Database = Depends(get_db)) -> dict:
-    # One ranked pool feeds three of the four slices: relevance first, so a
-    # three-hour-old United transfer line beats a fresh piece about a rival.
+    now = utcnow()
+    # One ranked pool feeds three of the four slices: relevance + recency, so a
+    # fresh United story beats both rival-club filler and multi-day-old news.
     pool = news_service.ranked(database, limit=40)
+    lead_doc = news_service.pick_home_lead(database, fallback_pool=pool, now=now)
 
-    ticker = [{"id": n["id"], "title": n["title"]} for n in pool[:6]]
-    live = [news_service.live_item(n) for n in pool[:5]]
-    stories = [
-        {
-            "id": n["id"],
-            "image": n.get("image"),
-            "title": n["title"],
-            "sponsor": n.get("source") or "SimplyUtd",
-            "time": news_service.minutes_ago(n.get("published_at")),
-            "category": n.get("category"),
-        }
-        for n in pool[:12]
-    ]
+    ordered_stories: list[dict] = []
+    seen_ids: set[str] = set()
+    if lead_doc and lead_doc.get("id"):
+        ordered_stories.append(lead_doc)
+        seen_ids.add(lead_doc["id"])
+    for item in pool:
+        item_id = item.get("id")
+        if not item_id or item_id in seen_ids:
+            continue
+        ordered_stories.append(item)
+        seen_ids.add(item_id)
+        if len(ordered_stories) >= 12:
+            break
+
+    lead = news_service.home_story_item(lead_doc, now=now) if lead_doc else None
+    stories = [news_service.home_story_item(n, now=now) for n in ordered_stories[:12]]
+    ticker = [{"id": n["id"], "title": strip_html(n.get("title"))} for n in ordered_stories[:6]]
+    live = [news_service.live_item(n, now=now) for n in ordered_stories[:5]]
 
     # "Trending" stays engagement-ordered — that is the point of the section —
     # but the club gate is still applied so it can never be led by another team.
@@ -55,12 +62,18 @@ def home(database: Database = Depends(get_db)) -> dict:
     trending = [
         {
             "id": n["id"],
-            "title": n["title"],
+            "title": strip_html(n.get("title")),
             "sponsor": n.get("source") or "SimplyUtd",
             "views": n.get("views", 0),
         }
         for n in news_service.united_only(by_views, min_items=5)[:5]
     ]
 
-    return {"ticker": ticker, "live": live, "stories": stories, "trending": trending}
+    return {
+        "lead": lead,
+        "ticker": ticker,
+        "live": live,
+        "stories": stories,
+        "trending": trending,
+    }
 
