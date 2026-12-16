@@ -12,7 +12,7 @@ from pymongo.errors import DuplicateKeyError
 
 from .. import db as db_module
 from ..schemas import NewsCreate, NewsUpdate
-from ..utils import http_url, new_id, serialize, serialize_many, slugify, utcnow
+from ..utils import clean_syndicated_text, http_url, new_id, serialize, serialize_many, slugify, strip_html, utcnow
 from . import classify, feed_rank
 from .rss import FeedEntry
 
@@ -74,7 +74,7 @@ def list_news(
             status=status or "Published",
             min_items=max(1, min_items),
         )
-        return serialize_many(items), total
+        return [_clean_story_fields(item) for item in serialize_many(items)], total
 
     query: dict[str, Any] = {}
     if status and status.lower() != "all":
@@ -107,16 +107,30 @@ def _by_id_or_slug(news_id: str) -> dict[str, Any]:
     return {"$or": [{"id": news_id}, {"slug": news_id}]}
 
 
+def _clean_story_fields(doc: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Normalise stored RSS title/summary/content on read so legacy records render cleanly."""
+    if doc is None:
+        return None
+    cleaned = dict(doc)
+    if isinstance(cleaned.get("title"), str):
+        cleaned["title"] = strip_html(cleaned["title"])
+    if isinstance(cleaned.get("summary"), str):
+        cleaned["summary"] = clean_syndicated_text(cleaned["summary"])
+    if isinstance(cleaned.get("content"), str):
+        cleaned["content"] = clean_syndicated_text(cleaned["content"])
+    return cleaned
+
+
 def get_news(database: Database, news_id: str, *, public: bool = False) -> dict[str, Any] | None:
     query = _by_id_or_slug(news_id)
     if public:
         query.update(db_module.PUBLISHED_NEWS)
-    return serialize(database[db_module.NEWS].find_one(query))
+    return _clean_story_fields(serialize(database[db_module.NEWS].find_one(query)))
 
 
 def body_of(doc: dict[str, Any]) -> str:
     """The text shown on an article page: syndicated content, else the summary."""
-    return (doc.get("content") or doc.get("summary") or "").strip()
+    return clean_syndicated_text(doc.get("content") or doc.get("summary") or "")
 
 
 def minutes_ago(value: datetime | None, *, now: datetime | None = None) -> int:
@@ -136,8 +150,8 @@ def story_card(doc: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": doc.get("id"),
         "slug": doc.get("slug"),
-        "title": doc.get("title"),
-        "summary": doc.get("summary"),
+        "title": strip_html(doc.get("title")) if isinstance(doc.get("title"), str) else doc.get("title"),
+        "summary": clean_syndicated_text(doc.get("summary")) if isinstance(doc.get("summary"), str) else doc.get("summary"),
         "image": doc.get("image"),
         "source": doc.get("source"),
         "category": doc.get("category"),
@@ -148,11 +162,13 @@ def story_card(doc: dict[str, Any]) -> dict[str, Any]:
 
 def live_item(doc: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
     """Compact shape used by the "Live United" update stream."""
+    title = strip_html(doc.get("title")) if isinstance(doc.get("title"), str) else doc.get("title")
+    description = clean_syndicated_text(doc.get("summary") or doc.get("content") or "") or title
     return {
         "id": doc.get("id"),
         "slug": doc.get("slug"),
-        "title": doc.get("title"),
-        "description": doc.get("summary") or doc.get("content") or doc.get("title"),
+        "title": title,
+        "description": description,
         "comments": doc.get("comments", 0),
         "time": minutes_ago(doc.get("published_at"), now=now),
         "image": doc.get("image"),
@@ -244,13 +260,118 @@ def increment_views(database: Database, news_id: str) -> dict[str, Any] | None:
 
 def ticker(database: Database, limit: int = 6) -> list[dict[str, Any]]:
     docs, _ = feed_rank.fetch(database, limit=limit, min_items=1, max_per_source=2)
-    return [{"id": d.get("id"), "title": d.get("title")} for d in docs]
+    return [{"id": d.get("id"), "title": strip_html(d.get("title")) if isinstance(d.get("title"), str) else d.get("title")} for d in docs]
 
 
 def ranked(database: Database, *, limit: int = 12, skip: int = 0) -> list[dict[str, Any]]:
     """A page of the United-first feed, used by the home page slices."""
     docs, _ = feed_rank.fetch(database, limit=limit, skip=skip, min_items=1)
     return serialize_many(docs)
+
+
+#: Target recency window for the home-page big-screen lead story (1-5 hours),
+#: plus progressive fallback horizons when no story landed inside the window.
+LEAD_WINDOW_HOURS: tuple[float, ...] = (5.0, 12.0, 24.0)
+LEAD_FEATURED_BONUS = 25.0
+
+
+def _story_age_hours(value: Any, now: datetime) -> float:
+    if not isinstance(value, datetime):
+        if isinstance(value, str):
+            try:
+                value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                return 24.0 * 30.0
+        else:
+            return 24.0 * 30.0
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return max(0.0, (now - value).total_seconds() / 3600.0)
+
+
+def _lead_importance(doc: dict[str, Any], analysis: feed_rank.Analysis, age_hours: float) -> float:
+    """Importance score inside a recent window.
+
+    Within the 1-5h lead window, editorial significance (club relevance,
+    publisher quality, featured flag and reader engagement) dominates, with a
+    gentle nudge toward stories sitting right in the 1-5h sweet spot and
+    recency acting as the tiebreaker.
+    """
+    sweet_spot = 4.0 if 1.0 <= age_hours <= 5.0 else 2.0 if age_hours < 1.0 else 0.0
+    featured = LEAD_FEATURED_BONUS if doc.get("featured") else 0.0
+    return (
+        featured
+        + analysis.relevance
+        + analysis.quality * 1.5
+        + analysis.engagement
+        + analysis.recency * 0.35
+        + sweet_spot
+    )
+
+
+def home_story_item(doc: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
+    """Serialised card shape for ``GET /api/home`` lead and story strips."""
+    title = strip_html(doc.get("title")) if isinstance(doc.get("title"), str) else doc["title"]
+    description = clean_syndicated_text(doc.get("summary") or doc.get("content") or "") or None
+    return {
+        "id": doc["id"],
+        "image": doc.get("image"),
+        "title": title,
+        "description": description,
+        "sponsor": doc.get("source") or "SimplyUtd",
+        "time": minutes_ago(doc.get("published_at"), now=now),
+        "category": doc.get("category"),
+        "published_at": doc.get("published_at"),
+    }
+
+
+def pick_home_lead(
+    database: Database,
+    *,
+    fallback_pool: list[dict[str, Any]] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Pick the most important United story from the last 1-5 hours.
+
+    Searches recent published stories with cover artwork first so a major
+    story within 1-5 hours always wins the big-screen hero slot over multi-day
+    articles. If nothing was published in the last 5 hours (quiet overnight
+    stretch or a cold test database), widens progressively to 12h -> 24h ->
+    the top ranked United pool so the hero is never blank.
+    """
+    reference = now or utcnow()
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=timezone.utc)
+
+    recent_docs = list(
+        database[db_module.NEWS]
+        .find(db_module.PUBLISHED_NEWS, {"_id": 0})
+        .sort("published_at", DESCENDING)
+        .limit(200)
+    )
+
+    scored: list[tuple[float, float, dict[str, Any], bool]] = []
+    for raw in recent_docs:
+        age = _story_age_hours(raw.get("published_at"), reference)
+        analysis = feed_rank.analyse(raw, now=reference)
+        importance = _lead_importance(raw, analysis, age)
+        scored.append((age, importance, raw, analysis.united))
+
+    united_Pool = [row for row in scored if row[3]]
+    candidates = united_Pool if united_Pool else scored
+
+    for horizon in LEAD_WINDOW_HOURS:
+        in_window = [row for row in candidates if row[0] <= horizon]
+        if in_window:
+            best = max(in_window, key=lambda row: row[1])[2]
+            return serialize(best)
+
+    if fallback_pool:
+        return fallback_pool[0]
+    if candidates:
+        best = max(candidates, key=lambda row: row[1] - row[0] * 0.5)[2]
+        return serialize(best)
+    return None
 
 
 def category_counts(database: Database, *, pool_size: int = 1000) -> dict[str, Any]:

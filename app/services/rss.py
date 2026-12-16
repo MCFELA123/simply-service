@@ -17,7 +17,7 @@ import feedparser
 import httpx
 
 from ..config import settings
-from ..utils import http_url, parse_datetime, strip_html
+from ..utils import clean_syndicated_text, http_url, parse_datetime, strip_html
 from . import classify, cover_image
 
 logger = logging.getLogger("simplyutd.rss")
@@ -147,7 +147,7 @@ def normalize_entry(entry: dict, feed_title: str = "", category: str = "News", *
         return None
     images, rejected_images, prefer_preview = _image_urls(entry, link)
     summary_html = entry.get("summary") or entry.get("description") or ""
-    summary = strip_html(summary_html)
+    summary = clean_syndicated_text(summary_html)
     tags = [strip_html(t.get("term", "")) for t in (entry.get("tags") or []) if isinstance(t, dict)]
     tags = [t for t in tags if t][:8]
     # Feeds do not ship a usable section, so derive one from what they did send.

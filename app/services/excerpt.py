@@ -7,7 +7,7 @@ from html.parser import HTMLParser
 import httpx
 
 from ..config import settings
-from ..utils import http_url, strip_html
+from ..utils import clean_syndicated_text, http_url
 from . import cover_image
 
 logger = logging.getLogger("simplyutd.excerpt")
@@ -105,4 +105,7 @@ def fetch_preview(url: str, *, timeout: float | None = None) -> dict[str, str | 
         base_url=base_url,
         alt_key="twitter:image:alt",
     )
-    return {"description": strip_html(desc)[:settings.news_excerpt_length] or None, "image": image}
+    return {
+        "description": clean_syndicated_text(desc)[:settings.news_excerpt_length] or None,
+        "image": image,
+    }

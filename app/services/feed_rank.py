@@ -338,7 +338,7 @@ def analyse(doc: dict[str, Any], *, now: datetime | None = None) -> Analysis:
 
     score = relevance + recency + engagement + quality
     if united:
-        score = max(score, GATE_FLOOR + relevance)
+        score = max(score, GATE_FLOOR)
 
     return Analysis(
         united=united,
