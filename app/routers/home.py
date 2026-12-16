@@ -25,9 +25,10 @@ router = APIRouter(prefix="/api/home", tags=["home"])
 @router.get("")
 def home(database: Database = Depends(get_db)) -> dict:
     now = utcnow()
-    # One ranked pool feeds three of the four slices: relevance + recency, so a
-    # fresh United story beats both rival-club filler and multi-day-old news.
-    pool = news_service.ranked(database, limit=40)
+    # Pick the most important United story from 25min-3h for the big-screen lead,
+    # and fill "More Stories" with the newest published United stories so fresh
+    # 2min-2hr updates appear immediately instead of being buried behind older pieces.
+    pool = news_service.ranked(database, limit=20)
     lead_doc = news_service.pick_home_lead(database, fallback_pool=pool, now=now)
 
     ordered_stories: list[dict] = []
@@ -35,7 +36,14 @@ def home(database: Database = Depends(get_db)) -> dict:
     if lead_doc and lead_doc.get("id"):
         ordered_stories.append(lead_doc)
         seen_ids.add(lead_doc["id"])
-    for item in pool:
+
+    recent_stories = news_service.latest_united(
+        database,
+        limit=12,
+        exclude_ids=seen_ids,
+        now=now,
+    )
+    for item in recent_stories:
         item_id = item.get("id")
         if not item_id or item_id in seen_ids:
             continue
@@ -43,6 +51,16 @@ def home(database: Database = Depends(get_db)) -> dict:
         seen_ids.add(item_id)
         if len(ordered_stories) >= 12:
             break
+
+    if len(ordered_stories) < 12:
+        for item in pool:
+            item_id = item.get("id")
+            if not item_id or item_id in seen_ids:
+                continue
+            ordered_stories.append(item)
+            seen_ids.add(item_id)
+            if len(ordered_stories) >= 12:
+                break
 
     lead = news_service.home_story_item(lead_doc, now=now) if lead_doc else None
     stories = [news_service.home_story_item(n, now=now) for n in ordered_stories[:12]]

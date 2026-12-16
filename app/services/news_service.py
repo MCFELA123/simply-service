@@ -269,9 +269,11 @@ def ranked(database: Database, *, limit: int = 12, skip: int = 0) -> list[dict[s
     return serialize_many(docs)
 
 
-#: Target recency window for the home-page big-screen lead story (1-5 hours),
-#: plus progressive fallback horizons when no story landed inside the window.
-LEAD_WINDOW_HOURS: tuple[float, ...] = (5.0, 12.0, 24.0)
+#: Target recency window for the home-page big-screen lead story (25 min – 3 hours),
+#: plus progressive fallback horizons when no story sits inside that window.
+LEAD_MIN_AGE_HOURS = 25.0 / 60.0
+LEAD_MAX_AGE_HOURS = 3.0
+LEAD_FALLBACK_WINDOWS_HOURS: tuple[float, ...] = (3.0, 6.0, 12.0, 24.0)
 LEAD_FEATURED_BONUS = 25.0
 
 
@@ -292,12 +294,12 @@ def _story_age_hours(value: Any, now: datetime) -> float:
 def _lead_importance(doc: dict[str, Any], analysis: feed_rank.Analysis, age_hours: float) -> float:
     """Importance score inside a recent window.
 
-    Within the 1-5h lead window, editorial significance (club relevance,
+    Within the 25min-3h lead window, editorial significance (club relevance,
     publisher quality, featured flag and reader engagement) dominates, with a
-    gentle nudge toward stories sitting right in the 1-5h sweet spot and
+    gentle nudge toward stories sitting right in the 25min-3h sweet spot and
     recency acting as the tiebreaker.
     """
-    sweet_spot = 4.0 if 1.0 <= age_hours <= 5.0 else 2.0 if age_hours < 1.0 else 0.0
+    sweet_spot = 4.0 if LEAD_MIN_AGE_HOURS <= age_hours <= LEAD_MAX_AGE_HOURS else 0.0
     featured = LEAD_FEATURED_BONUS if doc.get("featured") else 0.0
     return (
         featured
@@ -325,19 +327,52 @@ def home_story_item(doc: dict[str, Any], *, now: datetime | None = None) -> dict
     }
 
 
+def latest_united(
+    database: Database,
+    *,
+    limit: int = 12,
+    exclude_ids: set[str] | None = None,
+    min_items: int = 1,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Return the newest published United stories strictly sorted by date descending.
+
+    Used by the home-page "More Stories" strip so fresh stories always appear
+    in pure chronological order (newest first).
+    """
+    reference = now or utcnow()
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=timezone.utc)
+
+    excluded = exclude_ids or set()
+    recent_docs = serialize_many(
+        list(
+            database[db_module.NEWS]
+            .find(db_module.PUBLISHED_NEWS, {"_id": 0})
+            .sort("published_at", DESCENDING)
+            .limit(max(60, limit * 8))
+        )
+    )
+    filtered = [doc for doc in recent_docs if doc.get("id") and doc["id"] not in excluded]
+    united_docs = [doc for doc in filtered if feed_rank.analyse(doc, now=reference).united]
+    pool = united_docs if len(united_docs) >= min_items else filtered
+    pool.sort(key=lambda doc: _story_age_hours(doc.get("published_at"), reference))
+    return pool[:limit]
+
+
 def pick_home_lead(
     database: Database,
     *,
     fallback_pool: list[dict[str, Any]] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any] | None:
-    """Pick the most important United story from the last 1-5 hours.
+    """Pick the most important United story from 25 minutes to 3 hours ago.
 
     Searches recent published stories with cover artwork first so a major
-    story within 1-5 hours always wins the big-screen hero slot over multi-day
-    articles. If nothing was published in the last 5 hours (quiet overnight
-    stretch or a cold test database), widens progressively to 12h -> 24h ->
-    the top ranked United pool so the hero is never blank.
+    story within 25min-3h wins the big-screen hero slot over multi-day
+    articles. If nothing sits inside 25min-3h, widens progressively to
+    <=3h (including brand-new stories) -> 6h -> 12h -> 24h -> the top ranked
+    United pool so the hero is never blank.
     """
     reference = now or utcnow()
     if reference.tzinfo is None:
@@ -357,10 +392,17 @@ def pick_home_lead(
         importance = _lead_importance(raw, analysis, age)
         scored.append((age, importance, raw, analysis.united))
 
-    united_Pool = [row for row in scored if row[3]]
-    candidates = united_Pool if united_Pool else scored
+    united_pool = [row for row in scored if row[3]]
+    candidates = united_pool if united_pool else scored
 
-    for horizon in LEAD_WINDOW_HOURS:
+    primary_window = [
+        row for row in candidates if LEAD_MIN_AGE_HOURS <= row[0] <= LEAD_MAX_AGE_HOURS
+    ]
+    if primary_window:
+        best = max(primary_window, key=lambda row: row[1])[2]
+        return serialize(best)
+
+    for horizon in LEAD_FALLBACK_WINDOWS_HOURS:
         in_window = [row for row in candidates if row[0] <= horizon]
         if in_window:
             best = max(in_window, key=lambda row: row[1])[2]
