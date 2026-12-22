@@ -38,6 +38,89 @@ def _unique_slug(database: Database, base: str) -> str:
     return candidate
 
 
+def _parse_dt(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str) and value:
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+def _chronological_sort_key(doc: dict[str, Any], sort: str) -> tuple[float, float, str]:
+    created_dt = _parse_dt(doc.get("created_at"))
+    published_dt = _parse_dt(doc.get("published_at"))
+    created_ts = created_dt.timestamp() if created_dt else -1.0
+    published_ts = published_dt.timestamp() if published_dt else -1.0
+    if sort == "created_at":
+        return (
+            created_ts if created_ts >= 0 else published_ts,
+            published_ts,
+            str(doc.get("id") or ""),
+        )
+    return (
+        published_ts if published_ts >= 0 else created_ts,
+        created_ts,
+        str(doc.get("id") or ""),
+    )
+
+
+def _list_united_chronological(
+    database: Database,
+    *,
+    status: str | None = "Published",
+    category: str | None = None,
+    featured: bool | None = None,
+    q: str | None = None,
+    source: str | None = None,
+    limit: int = 20,
+    skip: int = 0,
+    sort: str = "created_at",
+    min_items: int = 1,
+    pool_size: int = 2000,
+) -> tuple[list[dict[str, Any]], int]:
+    """List United stories in strict chronological order (newest first)."""
+    criteria: dict[str, Any] = {}
+    if status == "Published":
+        criteria.update(db_module.PUBLISHED_NEWS)
+    elif status and status.lower() != "all":
+        criteria["status"] = status
+    if category and category.lower() not in {"all", ""}:
+        criteria["category"] = category
+    if source:
+        criteria["source"] = source
+    if featured is not None:
+        criteria["featured"] = featured
+    if q:
+        criteria["$or"] = [
+            {"title": {"$regex": q, "$options": "i"}},
+            {"summary": {"$regex": q, "$options": "i"}},
+            {"source": {"$regex": q, "$options": "i"}},
+        ]
+
+    primary_field = "created_at" if sort == "created_at" else "published_at"
+    secondary_field = "published_at" if primary_field == "created_at" else "created_at"
+    raw_docs = list(
+        database[db_module.NEWS]
+        .find(criteria, {"_id": 0})
+        .sort([(primary_field, DESCENDING), (secondary_field, DESCENDING)])
+        .limit(max(1, pool_size))
+    )
+    now = utcnow()
+    gated = [doc for doc in raw_docs if feed_rank.analyse(doc, now=now).united]
+    pool = gated if len(gated) >= max(1, min_items) else raw_docs
+    pool.sort(key=lambda doc: _chronological_sort_key(doc, sort), reverse=True)
+
+    total = len(pool)
+    clamped_skip = max(0, skip)
+    clamped_limit = max(1, min(limit, 100))
+    page = pool[clamped_skip : clamped_skip + clamped_limit]
+    return [_clean_story_fields(item) for item in serialize_many(page)], total
+
+
 def list_news(
     database: Database,
     *,
@@ -48,21 +131,33 @@ def list_news(
     source: str | None = None,
     limit: int = 20,
     skip: int = 0,
-    sort: str = "published_at",
+    sort: str = "created_at",
     united_only: bool = True,
-    min_items: int = 8,
+    min_items: int = 1,
 ) -> tuple[list[dict[str, Any]], int]:
     """List articles.
 
-    The public surfaces are United-only and ordered by the relevance algorithm
-    in :mod:`app.services.feed_rank`; admin listings pass ``united_only=False``
-    to see the raw corpus in plain chronological order.
-
-    ``min_items`` is the size the club-gated pool must reach before the ranking
-    falls back to the unfiltered one. Callers behind a section filter pass a low
-    value so a thin section never has to pad itself with rival-club stories.
+    When ``sort`` is ``"created_at"`` (the default — chronological order by date
+    added, newest to oldest) or ``"published_at"``, United-gated public listings
+    return stories strictly in chronological order without relevance or
+    source-diversification reshuffling. Passing ``sort="ranked"`` opts into the
+    relevance score ordering in :mod:`app.services.feed_rank`. Admin listings
+    pass ``united_only=False`` to see the raw corpus in plain chronological order.
     """
     if united_only:
+        if sort in {"created_at", "published_at"}:
+            return _list_united_chronological(
+                database,
+                status=status or "Published",
+                category=category,
+                featured=featured,
+                q=q,
+                source=source,
+                limit=limit,
+                skip=skip,
+                sort=sort,
+                min_items=min_items,
+            )
         items, total = feed_rank.fetch(
             database,
             limit=max(1, min(limit, 100)),
@@ -92,10 +187,12 @@ def list_news(
             {"source": {"$regex": q, "$options": "i"}},
         ]
 
+    sort_field = "created_at" if sort == "created_at" else "published_at"
+    secondary_field = "published_at" if sort_field == "created_at" else "created_at"
     cursor = (
         database[db_module.NEWS]
         .find(query)
-        .sort(sort, DESCENDING)
+        .sort([(sort_field, DESCENDING), (secondary_field, DESCENDING)])
         .skip(max(0, skip))
         .limit(max(1, min(limit, 100)))
     )
@@ -315,30 +412,32 @@ def home_story_item(doc: dict[str, Any], *, now: datetime | None = None) -> dict
     """Serialised card shape for ``GET /api/home`` lead and story strips."""
     title = strip_html(doc.get("title")) if isinstance(doc.get("title"), str) else doc["title"]
     description = clean_syndicated_text(doc.get("summary") or doc.get("content") or "") or None
+    added_or_published = _parse_dt(doc.get("created_at")) or _parse_dt(doc.get("published_at"))
     return {
         "id": doc["id"],
         "image": doc.get("image"),
         "title": title,
         "description": description,
         "sponsor": doc.get("source") or "SimplyUtd",
-        "time": minutes_ago(doc.get("published_at"), now=now),
+        "time": minutes_ago(added_or_published, now=now),
         "category": doc.get("category"),
         "published_at": doc.get("published_at"),
+        "created_at": doc.get("created_at"),
     }
 
 
 def latest_united(
     database: Database,
     *,
-    limit: int = 12,
+    limit: int = 24,
     exclude_ids: set[str] | None = None,
     min_items: int = 1,
     now: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Return the newest published United stories strictly sorted by date descending.
+    """Return the newest published United stories strictly sorted by date added descending.
 
-    Used by the home-page "More Stories" strip so fresh stories always appear
-    in pure chronological order (newest first).
+    Used by the home-page "More Stories" strip so every newly added story appears
+    immediately in pure chronological order (newest to oldest).
     """
     reference = now or utcnow()
     if reference.tzinfo is None:
@@ -349,14 +448,14 @@ def latest_united(
         list(
             database[db_module.NEWS]
             .find(db_module.PUBLISHED_NEWS, {"_id": 0})
-            .sort("published_at", DESCENDING)
-            .limit(max(60, limit * 8))
+            .sort([("created_at", DESCENDING), ("published_at", DESCENDING)])
+            .limit(max(100, limit * 8))
         )
     )
     filtered = [doc for doc in recent_docs if doc.get("id") and doc["id"] not in excluded]
     united_docs = [doc for doc in filtered if feed_rank.analyse(doc, now=reference).united]
     pool = united_docs if len(united_docs) >= min_items else filtered
-    pool.sort(key=lambda doc: _story_age_hours(doc.get("published_at"), reference))
+    pool.sort(key=lambda doc: _chronological_sort_key(doc, "created_at"), reverse=True)
     return pool[:limit]
 
 
@@ -416,19 +515,23 @@ def pick_home_lead(
     return None
 
 
-def category_counts(database: Database, *, pool_size: int = 1000) -> dict[str, Any]:
+def category_counts(database: Database, *, pool_size: int = 2000) -> dict[str, Any]:
     """How many club-relevant stories sit in each section.
 
-    Counted over the gated corpus (never the raw one) so the numbers on the
-    section tabs match the lists the tabs actually open. Sections are returned
-    in descending size, with the generic "News" bucket always last.
+    Counted over the same United-gated published pool used by ``list_news`` so
+    the numbers on the section tabs match the lists the tabs actually open.
+    Sections are returned in descending size, with the generic "News" bucket
+    always last.
     """
-    docs, _ = feed_rank.fetch(
-        database,
-        limit=max(1, pool_size),
-        min_items=1,
-        max_per_source=max(1, pool_size),
+    raw_docs = list(
+        database[db_module.NEWS]
+        .find(db_module.PUBLISHED_NEWS, {"_id": 0})
+        .sort([("created_at", DESCENDING), ("published_at", DESCENDING)])
+        .limit(max(1, pool_size))
     )
+    now = utcnow()
+    gated = [doc for doc in raw_docs if feed_rank.analyse(doc, now=now).united]
+    docs = gated if gated else raw_docs
 
     counts: Counter[str] = Counter()
     for doc in docs:

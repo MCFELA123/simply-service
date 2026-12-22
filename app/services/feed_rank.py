@@ -69,6 +69,7 @@ CONTEXT_TERMS: tuple[str, ...] = (
     "ineos",
     "glazer",
     "ratcliffe",
+    "pochettino",
     "amorim",
     "ten hag",
     "bruno fernandes",
@@ -80,7 +81,9 @@ CONTEXT_TERMS: tuple[str, ...] = (
     "mount",
     "dalot",
     "onana",
+    "maguire",
     "martinez",
+    "martínez",
     "shaw",
     "casemiro",
     "eriksen",
@@ -90,6 +93,14 @@ CONTEXT_TERMS: tuple[str, ...] = (
     "mazraoui",
     "ugarte",
     "yoro",
+    "dorgu",
+    "heaven",
+    "amass",
+    "cunha",
+    "mbeumo",
+    "sesko",
+    "šeško",
+    "chido obi",
     "amad diallo",
     "bayindir",
     "lammens",
@@ -100,6 +111,32 @@ CONTEXT_TERMS: tuple[str, ...] = (
     "europa league",
     "fa cup final",
     "carabao cup",
+)
+
+#: Dedicated Manchester United publications and feed titles. Stories from these
+#: feeds are inherently United coverage unless they explicitly focus on rivals
+#: without any United signal.
+DEDICATED_UNITED_SOURCES: tuple[str, ...] = (
+    "simplyutd",
+    "the peoples person",
+    "peoples person",
+    "united in focus",
+    "stretty news",
+    "manchester united",
+    "man united",
+    "man utd",
+    "red devils",
+)
+
+#: Dedicated Manchester United URL path markers on multi-club publishers
+#: (e.g. BBC Sport's `/teams/manchester-united` or MEN's `/manchester-united-fc`).
+DEDICATED_UNITED_URL_MARKERS: tuple[str, ...] = (
+    "/teams/manchester-united",
+    "/football/manchesterunited",
+    "/manchester-united-fc",
+    "thepeoplesperson.com",
+    "unitedinfocus.com",
+    "strettynews.com",
 )
 
 #: Other clubs that also end in "United". A bare "United" next to one of these
@@ -296,11 +333,39 @@ def analyse(doc: dict[str, Any], *, now: datetime | None = None) -> Analysis:
         relevance += W_CATEGORY_HIT
 
     # Rivals are only a negative when the article has no United signal of its own.
+    rival_hits = 0
     if not strong_title and not strong_body and not bare_title:
         rival_hits = _count_terms(title, RIVAL_TERMS) + _count_terms(body, RIVAL_TERMS)
         if rival_hits:
             relevance += W_RIVAL_PENALTY
             reasons.append(f"rival-only:{rival_hits}")
+
+    source = str(doc.get("source") or "").lower()
+    source_url = str(doc.get("source_url") or "").lower()
+    is_editorial = doc.get("external") is False
+    dedicated_united_feed = (
+        any(marker in source for marker in DEDICATED_UNITED_SOURCES)
+        or any(marker in source_url for marker in DEDICATED_UNITED_URL_MARKERS)
+    )
+    generic_league_roundup = (
+        not (strong_title or strong_body or bare_title or bare_body or context_hits >= 1)
+        and any(
+            phrase in title or phrase in body
+            for phrase in (
+                "every premier league club",
+                "all eight braces",
+                "best premier league match",
+                "premier league matchweek",
+            )
+        )
+    )
+    dedicated_gate = (
+        (is_editorial or dedicated_united_feed)
+        and rival_hits == 0
+        and not generic_league_roundup
+    )
+    if dedicated_gate and not (strong_title or strong_body or bare_title or bare_body or context_hits >= 1):
+        reasons.append("editorial-or-united-source")
 
     united = bool(
         strong_title
@@ -309,6 +374,7 @@ def analyse(doc: dict[str, Any], *, now: datetime | None = None) -> Analysis:
         or bare_body
         or context_hits >= 1
         or "tagged-united" in reasons
+        or dedicated_gate
     )
 
     engagement = min(
@@ -323,7 +389,6 @@ def analyse(doc: dict[str, Any], *, now: datetime | None = None) -> Analysis:
     else:
         quality += W_NO_IMAGE
         reasons.append("no-image")
-    source = str(doc.get("source") or "").lower()
     for name, points in SOURCE_TIERS.items():
         if name in source:
             quality += points
