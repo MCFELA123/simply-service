@@ -26,11 +26,12 @@ router = APIRouter(prefix="/api/home", tags=["home"])
 def home(database: Database = Depends(get_db)) -> dict:
     now = utcnow()
     # Pick the most important United story from 25min-3h for the big-screen lead,
-    # and fill "More Stories" with the newest published United stories so fresh
-    # 2min-2hr updates appear immediately instead of being buried behind older pieces.
-    pool = news_service.ranked(database, limit=20)
+    # and fill "More Stories" with all newest published United stories strictly
+    # sorted by date added (newest to oldest).
+    pool = news_service.ranked(database, limit=24)
     lead_doc = news_service.pick_home_lead(database, fallback_pool=pool, now=now)
 
+    max_home_stories = 25
     ordered_stories: list[dict] = []
     seen_ids: set[str] = set()
     if lead_doc and lead_doc.get("id"):
@@ -39,7 +40,7 @@ def home(database: Database = Depends(get_db)) -> dict:
 
     recent_stories = news_service.latest_united(
         database,
-        limit=12,
+        limit=max_home_stories,
         exclude_ids=seen_ids,
         now=now,
     )
@@ -49,21 +50,21 @@ def home(database: Database = Depends(get_db)) -> dict:
             continue
         ordered_stories.append(item)
         seen_ids.add(item_id)
-        if len(ordered_stories) >= 12:
+        if len(ordered_stories) >= max_home_stories:
             break
 
-    if len(ordered_stories) < 12:
+    if len(ordered_stories) < max_home_stories:
         for item in pool:
             item_id = item.get("id")
             if not item_id or item_id in seen_ids:
                 continue
             ordered_stories.append(item)
             seen_ids.add(item_id)
-            if len(ordered_stories) >= 12:
+            if len(ordered_stories) >= max_home_stories:
                 break
 
     lead = news_service.home_story_item(lead_doc, now=now) if lead_doc else None
-    stories = [news_service.home_story_item(n, now=now) for n in ordered_stories[:12]]
+    stories = [news_service.home_story_item(n, now=now) for n in ordered_stories[:max_home_stories]]
     ticker = [{"id": n["id"], "title": strip_html(n.get("title"))} for n in ordered_stories[:6]]
     live = [news_service.live_item(n, now=now) for n in ordered_stories[:5]]
 

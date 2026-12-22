@@ -30,6 +30,7 @@ def list_news(
         q=q,
         limit=limit,
         skip=skip,
+        sort="published_at",
         # Admin listings show the whole corpus in plain chronological order so
         # newly created stories are always visible, unlike the ranked public feed.
         united_only=False,

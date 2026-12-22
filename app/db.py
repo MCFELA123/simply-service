@@ -113,7 +113,9 @@ def ensure_indexes(db: Database) -> None:
     _safe(NEWS, [("source_url", ASCENDING)], unique=True, sparse=True)
     _safe(NEWS, [("image_source_key", ASCENDING)], sparse=True)
     _safe(NEWS, [("published_at", DESCENDING)])
+    _safe(NEWS, [("created_at", DESCENDING), ("published_at", DESCENDING)])
     _safe(NEWS, [("status", ASCENDING), ("published_at", DESCENDING)])
+    _safe(NEWS, [("status", ASCENDING), ("created_at", DESCENDING)])
     _safe(NEWS, [("category", ASCENDING)])
 
     _safe(PRODUCTS, [("slug", ASCENDING)], unique=True, sparse=True)

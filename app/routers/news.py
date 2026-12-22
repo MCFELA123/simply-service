@@ -17,9 +17,10 @@ def list_news(
     source: str | None = None,
     featured: bool | None = None,
     q: str | None = None,
+    sort: str = Query("created_at", pattern="^(created_at|published_at|ranked)$"),
     limit: int = Query(20, ge=1, le=100),
     skip: int = Query(0, ge=0),
-    min_items: int = Query(8, ge=1, le=50),
+    min_items: int = Query(1, ge=1, le=50),
     database: Database = Depends(get_db),
 ) -> ListResponse:
     items, total = news_service.list_news(
@@ -29,6 +30,7 @@ def list_news(
         source=source,
         featured=featured,
         q=q,
+        sort=sort,
         limit=limit,
         skip=skip,
         min_items=min_items,
